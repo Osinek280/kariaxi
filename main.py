@@ -9,8 +9,7 @@ import random
 import chardet
 import torch.nn.utils as nn_utils
 import threading
-import multiprocessing as mp
-import concurrent.futures
+from concurrent.futures import ThreadPoolExecutor
 
 """
 Mutliprocesing threadning HERE
@@ -1428,15 +1427,10 @@ THREADING_DATA = []
 
 
 def worker(idx_random):
-    global THREADING_DATA
-
     player_inputs1 = []
     player_inputs2 = []
 
-    all_batches1 = []
-    all_batches2 = []
-
-    winner_tensor = []
+    winner_tensor = None  # ZMIANA: Inicjalizacja jako None, ustawiana w pętli
 
     for step in range((history_amount * 2) + 1):
         step_idx = step + 1  # for 1-based indexing
@@ -1549,11 +1543,10 @@ def worker(idx_random):
     # Flattened match input → tensor (force float32 to avoid dtype mismatch)
     ###########player_inputs_tensor = torch.tensor(player_inputs, dtype=torch.float32).unsqueeze(0)  # [1, input_dim]
     player_inputs_tensor1 = torch.tensor(player_inputs1, dtype=torch.float32).unsqueeze(0).to(device)
-    all_batches1.append(player_inputs_tensor1)
     player_inputs_tensor2 = torch.tensor(player_inputs2, dtype=torch.float32).unsqueeze(0).to(device)
-    all_batches2.append(player_inputs_tensor2)
 
-    THREADING_DATA.append([all_batches1, all_batches2, winner_tensor])
+    # ZMIANA: Zwracaj bezpośrednio tuple zamiast append do global
+    return player_inputs_tensor1, player_inputs_tensor2, winner_tensor
 
 
 # TIME STEPS
@@ -1617,7 +1610,7 @@ class LiquidNN(nn.Module):
                 nn.Linear(hidden_dim, output_dim)
             )
         if COMPLEX_TYPE == "normed" or COMPLEX_TYPE == "mix" or COMPLEX_TYPE == "ortho":
-            self.output_fc = nn.Sequential(
+            SELF.output_fc = nn.Sequential(
                 nn.LayerNorm(hidden_dim),
                 nn.Linear(hidden_dim, output_dim)
             )
@@ -1675,189 +1668,53 @@ class LiquidNN(nn.Module):
         return h1
 
     def forward(self):
-        global THREADING_DATA
         Y_LABELS = []
         all_batches1 = []
         all_batches2 = []
 
-        threads = []
-
-        THREADING_DATA = []
-
-        for batch_idx in range(BATCH_SIZE):
+        # Krok 1: Wybierz losowe indeksy dla batcha
+        idx_list = []
+        for _ in range(BATCH_SIZE):
+            if not self.data_select:  # Jeśli lista pusta, zresetuj
+                self.data_select = list(range(1, self.data_amount + 1))
             idx_random = random.choice(self.data_select)
             self.data_select.remove(idx_random)
-            if len(self.data_select) == 0:
-                for x in range(self.data_amount):
-                    self.data_select.append(x + 1)
-            t = threading.Thread(target=worker, args=(idx_random,))
-            t.start()
-            threads.append(t)
+            idx_list.append(idx_random)
 
-        for t in threads:
-            t.join()
+        # Krok 2: Użyj ThreadPoolExecutor do równoległego przetwarzania
+        with ThreadPoolExecutor(max_workers=BATCH_SIZE) as executor:
+            results = list(executor.map(worker, idx_list))  # Zdefiniowana zmienna results
 
-        for batch_idx in range(BATCH_SIZE):
-            break
-            ###idx_random = random.randint(1, 28)
-            idx_random = random.choice(self.data_select)
-            self.data_select.remove(idx_random)
-            if len(self.data_select) == 0:
-                for x in range(self.data_amount):
-                    self.data_select.append(x + 1)
-
-            player_inputs1 = []
-            player_inputs2 = []
-
-            for step in range((history_amount * 2) + 1):
-                step_idx = step + 1  # for 1-based indexing
-
-                # Load JSON file
-                if step_idx == (history_amount * 2) + 1:
-                    path = f"CSGO_DATA/fixed_data/{idx_random}/mains.json"
-                    with open(path, "rb") as f:
-                        raw_data = f.read()
-                    encoding = chardet.detect(raw_data)["encoding"]
-                    data = json.loads(raw_data.decode(encoding))
-                    winner_label = data["winner"]
-                    #######################################winner_tensor = torch.tensor([1.0, 0.01], device=device) if winner_label == 0 else torch.tensor([0.01, 1.0], device=device)
-                    if CRITERION == "mse":
-                        winner_tensor = torch.tensor([0.9, 0.1], device=device) if winner_label == 0 else torch.tensor(
-                            [0.1, 0.9], device=device)
-                    if CRITERION == "entropy":
-                        winner_tensor = torch.tensor([1, 0], device=device) if winner_label == 0 else torch.tensor(
-                            [0, 1], device=device)
-                    Y_LABELS.append(winner_tensor)
-                elif step_idx <= history_amount:
-                    path = f"CSGO_DATA/fixed_data/{idx_random}/T1_DATA_{step_idx}.json"
-                else:
-                    t2_idx = step_idx - history_amount
-                    path = f"CSGO_DATA/fixed_data/{idx_random}/T2_DATA_{t2_idx}.json"
-
-                with open(path, "rb") as f:
-                    raw_data = f.read()
-                encoding = chardet.detect(raw_data)["encoding"]
-                data = json.loads(raw_data.decode(encoding))
-
-                if SHUFFLE_PLAYERS == "shuffle":
-                    data_team1_player = data["team1_players"][:]
-                    data_team2_player = data["team2_players"][:]
-                    random.shuffle(data_team1_player)
-                    random.shuffle(data_team2_player)
-                    players = data_team1_player + data_team2_player
-                if SHUFFLE_PLAYERS == "static":
-                    players = data["team1_players"] + data["team2_players"]
-                if SHUFFLE_PLAYERS == "sort":
-                    data_team1_player = sorted(data["team1_players"][:], key=lambda p: p["player"].lower())
-                    data_team2_player = sorted(data["team2_players"][:], key=lambda p: p["player"].lower())
-                    players = data_team1_player + data_team2_player
-                match_winner = data["winner"]
-
-                for player_data in players:
-                    if step_idx == (history_amount * 2) + 1:
-                        name = player_data["player"]
-                    else:
-                        name = player_data["player"]
-                        K = player_data["K"]
-                        D = player_data["D"]
-                        A = player_data["A"]
-                        plus_minus = player_data["+/-"]
-                        ADR = player_data["ADR"]
-                        MAP_SCORE = player_data["MAP_SCORE"]
-                        SCORE = player_data["SCORE"]
-                        FORM = player_data["FORM"]
-
-                    # if name not in self.vocab:
-                    #    raise ValueError(f"Unknown player name in data: {name}")
-                    name = name.encode("latin1").decode("utf-8")
-                    embed = player_embeddings.get(name)
-                    if embed is None:
-                        raise ValueError(f"No embedding found for player: {name}")
-                    embed = embed.tolist()
-
-                    k_scaled = scalar_K(K)
-                    d_scaled = scalar_D(D)
-                    a_scaled = scalar_A(A)
-                    plus_minus_scaled = scalar_plus_minus(plus_minus)
-                    adr_scaled = scalar_ADR(ADR)
-                    map_score_scaled = scalar_map_score(MAP_SCORE)
-                    score_scaled = scalar_score(SCORE)
-                    try:
-                        form_scaled = scalar_Form(FORM)
-                    except:
-                        # print(f"form_scaled problem scaler: folder: {idx_random}")
-                        # print(f"Form: {FORM}, Name: {name}")
-                        form_scaled = 0
-
-                    # Combine into single feature vector per player
-                    if step_idx == (history_amount * 2) + 1:
-                        player_vector = embed
-                    else:
-                        # player_vector = embed + [k_scaled, d_scaled, a_scaled, plus_minus_scaled, adr_scaled, map_score_scaled, score_scaled, form_scaled]
-                        player_vector = embed + [k_scaled, d_scaled, a_scaled, plus_minus_scaled, adr_scaled,
-                                                 score_scaled, form_scaled]
-
-                    if step_idx == (history_amount * 2) + 1:
-                        pass
-                    elif step_idx <= history_amount:
-                        player_inputs1.extend(player_vector)
-                    else:
-                        player_inputs2.extend(player_vector)
-
-                # Add match winner one-hot to the full match input
-                if step_idx == (history_amount * 2) + 1:
-                    pass
-                elif step_idx <= history_amount:
-                    if match_winner == 0:
-                        player_inputs1.extend([1.0, 0.01])
-                    else:
-                        player_inputs1.extend([0.01, 1.0])
-                else:
-                    if match_winner == 0:
-                        player_inputs2.extend([1.0, 0.01])
-                    else:
-                        player_inputs2.extend([0.01, 1.0])
-
-            # Flattened match input → tensor (force float32 to avoid dtype mismatch)
-            ###########player_inputs_tensor = torch.tensor(player_inputs, dtype=torch.float32).unsqueeze(0)  # [1, input_dim]
-            player_inputs_tensor1 = torch.tensor(player_inputs1, dtype=torch.float32).unsqueeze(0).to(device)
+        # Krok 3: Zbierz wyniki z results
+        for player_inputs_tensor1, player_inputs_tensor2, winner_tensor in results:
             all_batches1.append(player_inputs_tensor1)
-            player_inputs_tensor2 = torch.tensor(player_inputs2, dtype=torch.float32).unsqueeze(0).to(device)
             all_batches2.append(player_inputs_tensor2)
+            Y_LABELS.append(winner_tensor)
 
-        all_batches1 = []
-        all_batches2 = []
-        Y_LABELS = []
-        for x in range(BATCH_SIZE):
-            all_batches1.append(THREADING_DATA[x][0][0])
-            all_batches2.append(THREADING_DATA[x][1][0])
-            Y_LABELS.append(THREADING_DATA[x][2])
-
-        # Batch shape: [BATCH_SIZE, input_dim]
+        # Krok 4: Połącz tensory w batch
         batch_tensor1 = torch.cat(all_batches1, dim=0)
         batch_tensor2 = torch.cat(all_batches2, dim=0)
 
+        # Przetwarzanie w sieci neuronowej
         if NN_TYPE == "attention":
             x1 = self.input_fc(batch_tensor1)  # shape: [batch_size, hidden_dim]
             x1 = x1.unsqueeze(1)  # add sequence dim: [batch_size, seq_len=1, hidden_dim]
-
             x1 = self.transformer_blocks(x1)  # [batch_size, 1, hidden_dim]
             x1 = x1.squeeze(1)  # remove sequence dim
 
             x2 = self.input_fc(batch_tensor2)  # shape: [batch_size, hidden_dim]
             x2 = x2.unsqueeze(1)  # add sequence dim: [batch_size, seq_len=1, hidden_dim]
-
             x2 = self.transformer_blocks(x2)  # [batch_size, 1, hidden_dim]
             x2 = x2.squeeze(1)  # remove sequence dim
 
             if COMPLEX_TYPE == "std":
                 diff = x1 - x2
-            if COMPLEX_TYPE == "complex":
+            elif COMPLEX_TYPE == "complex":
                 diff = torch.cat([x1, x2, x1 - x2, x1 * x2], dim=-1)
-            if COMPLEX_TYPE == "x2":
+            elif COMPLEX_TYPE == "x2":
                 diff = torch.cat([x1 - x2, x1 * x2], dim=-1)
 
-        if NN_TYPE == "liquid":
+        elif NN_TYPE == "liquid":
             x1 = self.input_fc(batch_tensor1)
             x1 = self.run_liquid_layers(x1)
 
@@ -1866,57 +1723,51 @@ class LiquidNN(nn.Module):
 
             if COMPLEX_TYPE == "std":
                 diff = x1 - x2
-            if COMPLEX_TYPE == "complex":
+            elif COMPLEX_TYPE == "complex":
                 diff = torch.cat([x1, x2, x1 - x2, x1 * x2], dim=-1)
-            if COMPLEX_TYPE == "x2":
+            elif COMPLEX_TYPE == "x2":
                 diff = torch.cat([x1 - x2, x1 * x2], dim=-1)
-            if COMPLEX_TYPE == "ratio":
+            elif COMPLEX_TYPE == "ratio":
                 diff = x1 - x2
                 norm_diff = (x1 - x2) / (torch.abs(x1) + torch.abs(x2) + 1e-8)
                 diff = torch.cat([diff, norm_diff], dim=-1)
-            if COMPLEX_TYPE == "diffrence":
+            elif COMPLEX_TYPE == "diffrence":
                 diff = x1 - x2
                 abs_diff = torch.abs(diff)
                 diff = torch.cat([diff, abs_diff], dim=-1)
-            if COMPLEX_TYPE == "gated":  # << NEW: simple, order-consistent, same dim as "std"
+            elif COMPLEX_TYPE == "gated":
                 anti = x1 - x2
-                # symmetric scalars in (0,1]: gate ↑ when vectors align, ↓ when far apart
-                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)  # [B,1]
-                euc = torch.norm(anti, p=2, dim=-1, keepdim=True)  # [B,1]
-                gate = ((cos + 1.0) * 0.5) * (1.0 / (1.0 + euc))  # (0,1]
+                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)
+                euc = torch.norm(anti, p=2, dim=-1, keepdim=True)
+                gate = ((cos + 1.0) * 0.5) * (1.0 / (1.0 + euc))
                 diff = anti * gate
-            if COMPLEX_TYPE == "gated2":  # << NEW: simple, order-consistent, same dim as "std"
-                # """
-                alpha = 0.5  # how much cosine matters
-                beta = 1.0  # how much distance tempers
-                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)  # in [-1,1]
+            elif COMPLEX_TYPE == "gated2":
+                alpha = 0.5
+                beta = 1.0
+                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)
                 euc = torch.norm(x1 - x2, p=2, dim=-1, keepdim=True)
                 den = torch.norm(x1, p=2, dim=-1, keepdim=True) + torch.norm(x2, p=2, dim=-1, keepdim=True) + 1e-8
-                eucn = euc / den  # normalized distance in [0, ~1]
+                eucn = euc / den
                 gate = ((cos + 1.0) * 0.5).clamp(0, 1) ** alpha * (1.0 / (1.0 + beta * eucn))
                 diff = (x1 - x2) * gate.clamp_min(1e-6)
-                # """
-            if COMPLEX_TYPE == "normed":
+            elif COMPLEX_TYPE == "normed":
                 eps = 1e-8
                 denom = torch.norm(x1, p=2, dim=-1, keepdim=True) + torch.norm(x2, p=2, dim=-1, keepdim=True) + eps
                 diff = (x1 - x2) / denom
-            if COMPLEX_TYPE == "mix":
-                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)  # symmetric in [-1,1]
-                gate = ((cos + 1.0) * 0.5)  # [0,1]
+            elif COMPLEX_TYPE == "mix":
+                cos = F.cosine_similarity(x1, x2, dim=-1, eps=1e-8).unsqueeze(1)
+                gate = ((cos + 1.0) * 0.5)
                 diff = ((x1 - x2) / (torch.norm(x1, 2, dim=-1, keepdim=True) + torch.norm(x2, 2, dim=-1,
-                                                                                          keepdim=True) + 1e-8)) * gate.clamp_min(
-                    1e-6)
-            if COMPLEX_TYPE == "ortho":
+                                                                                          keepdim=True) + 1e-8)) * gate.clamp_min(1e-6)
+            elif COMPLEX_TYPE == "ortho":
                 eps = 1e-8
                 delta = x1 - x2
-                s = x1 + x2  # symmetric
+                s = x1 + x2
                 s2 = (s * s).sum(dim=-1, keepdim=True) + eps
                 proj = ((delta * s).sum(dim=-1, keepdim=True) / s2) * s
                 diff = delta - proj
+
         out = self.output_fc(diff)
-
-        return out, Y_LABELS
-
     @torch.no_grad()
     def predict(self, TEAM1, TEAM2):
         self.eval()
@@ -2223,7 +2074,6 @@ def get_player_nicknames(team_name, match_df):
 
 import os
 import json
-import torch.nn.functional as F
 
 # Preprocess team name column once (add a lowercase version to avoid recomputing)
 infrence_df_copy["Team_LC"] = infrence_df_copy["Team"].str.lower()
